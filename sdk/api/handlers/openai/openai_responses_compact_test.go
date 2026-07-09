@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
@@ -22,6 +23,8 @@ type compactCaptureExecutor struct {
 	alt          string
 	sourceFormat string
 	calls        int
+	delay        time.Duration
+	err          error
 }
 
 func (e *compactCaptureExecutor) Identifier() string { return "test-provider" }
@@ -30,6 +33,16 @@ func (e *compactCaptureExecutor) Execute(ctx context.Context, auth *coreauth.Aut
 	e.calls++
 	e.alt = opts.Alt
 	e.sourceFormat = opts.SourceFormat.String()
+	if e.delay > 0 {
+		select {
+		case <-ctx.Done():
+			return coreexecutor.Response{}, ctx.Err()
+		case <-time.After(e.delay):
+		}
+	}
+	if e.err != nil {
+		return coreexecutor.Response{}, e.err
+	}
 	return coreexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
 }
 
@@ -170,5 +183,46 @@ func TestOpenAIResponsesCompactDecodesZstdRequestBody(t *testing.T) {
 	}
 	if strings.TrimSpace(resp.Body.String()) != `{"ok":true}` {
 		t.Fatalf("body = %s", resp.Body.String())
+	}
+}
+
+func TestOpenAIResponsesCompactDoesNotEmitKeepAliveBeforeError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	executor := &compactCaptureExecutor{
+		delay: 1100 * time.Millisecond,
+		err: &coreauth.Error{
+			Code:       "upstream_unavailable",
+			Message:    "upstream unavailable",
+			HTTPStatus: http.StatusServiceUnavailable,
+		},
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+
+	auth := &coreauth.Auth{ID: "auth-compact-error", Provider: executor.Identifier(), Status: coreauth.StatusActive}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("Register auth: %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{NonStreamKeepAliveInterval: 1}, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.POST("/v1/responses/compact", h.Compact)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses/compact", strings.NewReader(`{"model":"test-model","input":"hello"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d; body = %s", resp.Code, http.StatusServiceUnavailable, resp.Body.String())
+	}
+	if resp.Flushed {
+		t.Fatal("compact response was flushed before completion")
+	}
+	if strings.HasPrefix(resp.Body.String(), "\n") {
+		t.Fatalf("body starts with keepalive newline: %q", resp.Body.String())
 	}
 }

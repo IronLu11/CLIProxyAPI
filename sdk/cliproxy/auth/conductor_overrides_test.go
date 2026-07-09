@@ -108,6 +108,193 @@ func TestManager_ShouldRetryAfterError_UsesOAuthModelAliasForCooldown(t *testing
 	}
 }
 
+func TestManager_ShouldRetryAfterError_RetriesTransientUpstreamWithoutCooldownWait(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetRetryConfig(5, 0, 0)
+	if _, errRegister := m.Register(context.Background(), &Auth{ID: "auth-transient-retry", Provider: "codex"}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	for attempt, want := range []time.Duration{
+		time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		10 * time.Second,
+	} {
+		wait, shouldRetry := m.shouldRetryAfterError(
+			&Error{HTTPStatus: http.StatusServiceUnavailable, Message: "connection timeout"},
+			attempt,
+			[]string{"codex"},
+			"gpt-5.5",
+			0,
+		)
+		if !shouldRetry {
+			t.Fatalf("attempt %d: expected transient upstream 503 to retry", attempt)
+		}
+		if wait != want {
+			t.Fatalf("attempt %d: wait = %v, want %v", attempt, wait, want)
+		}
+	}
+
+	_, shouldRetry := m.shouldRetryAfterError(
+		&Error{HTTPStatus: http.StatusServiceUnavailable, Message: "connection timeout"},
+		5,
+		[]string{"codex"},
+		"gpt-5.5",
+		0,
+	)
+	if shouldRetry {
+		t.Fatal("expected retry limit to stop transient upstream retry")
+	}
+}
+
+func TestManager_MarkResult_TransientUpstreamErrorDoesNotCooldownModel(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	m := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "auth-transient", Provider: "codex"}
+	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	model := "gpt-5.5"
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	m.MarkResult(context.Background(), Result{
+		AuthID:   auth.ID,
+		Provider: auth.Provider,
+		Model:    model,
+		Error:    &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "upstream connection timeout"},
+	})
+
+	updated, ok := m.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatal("expected auth to be present")
+	}
+	state := updated.ModelStates[model]
+	if state == nil {
+		t.Fatal("expected model state to be present")
+	}
+	if state.Unavailable {
+		t.Fatal("transient upstream errors should be recorded without blocking the model")
+	}
+	if !state.NextRetryAfter.IsZero() {
+		t.Fatalf("transient upstream errors should not set cooldown, got %v", state.NextRetryAfter)
+	}
+	if count := reg.GetModelCount(model); count <= 0 {
+		t.Fatalf("expected model count > 0 after transient upstream error, got %d", count)
+	}
+}
+
+func TestManager_MarkResult_CodexTransientForbiddenDoesNotCooldownModel(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	m := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "codex-transient-403", Provider: "codex"}
+	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	model := "gpt-5.5"
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	m.MarkResult(context.Background(), Result{
+		AuthID:   auth.ID,
+		Provider: auth.Provider,
+		Model:    model,
+		Error:    &Error{HTTPStatus: http.StatusForbidden, Message: "Forbidden"},
+	})
+
+	updated, ok := m.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatal("expected auth to be present")
+	}
+	state := updated.ModelStates[model]
+	if state == nil {
+		t.Fatal("expected model state to be present")
+	}
+	if state.Unavailable {
+		t.Fatal("transient Codex 403 should be recorded without blocking the model")
+	}
+	if !state.NextRetryAfter.IsZero() {
+		t.Fatalf("transient Codex 403 should not set cooldown, got %v", state.NextRetryAfter)
+	}
+	if count := reg.GetModelCount(model); count <= 0 {
+		t.Fatalf("expected model count > 0 after transient Codex 403, got %d", count)
+	}
+}
+
+func TestManager_MarkResult_CodexDefinitiveForbiddenStillCooldownsModel(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	m := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "codex-quota-403", Provider: "codex"}
+	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	model := "gpt-5.5"
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	m.MarkResult(context.Background(), Result{
+		AuthID:   auth.ID,
+		Provider: auth.Provider,
+		Model:    model,
+		Error:    &Error{HTTPStatus: http.StatusForbidden, Message: "insufficient_quota"},
+	})
+
+	updated, ok := m.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatal("expected auth to be present")
+	}
+	state := updated.ModelStates[model]
+	if state == nil {
+		t.Fatal("expected model state to be present")
+	}
+	if !state.Unavailable {
+		t.Fatal("definitive Codex 403 should block the model")
+	}
+	if state.NextRetryAfter.IsZero() {
+		t.Fatal("definitive Codex 403 should set cooldown")
+	}
+}
+
+func TestManager_ShouldRetryAfterError_CodexTransientForbiddenRetries(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetRetryConfig(1, 30*time.Second, 0)
+	if _, errRegister := m.Register(context.Background(), &Auth{ID: "codex-auth", Provider: "codex"}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	_, _, maxWait := m.retrySettings()
+	wait, shouldRetry := m.shouldRetryAfterError(&Error{HTTPStatus: http.StatusForbidden, Message: "Forbidden"}, 0, []string{"codex"}, "gpt-5.5", maxWait)
+	if !shouldRetry {
+		t.Fatal("expected transient Codex 403 to be retryable")
+	}
+	if wait <= 0 {
+		t.Fatalf("expected retry wait > 0, got %v", wait)
+	}
+
+	_, shouldRetry = m.shouldRetryAfterError(&Error{HTTPStatus: http.StatusForbidden, Message: "insufficient_quota"}, 0, []string{"codex"}, "gpt-5.5", maxWait)
+	if shouldRetry {
+		t.Fatal("expected definitive Codex 403 not to use transient retry")
+	}
+	_, shouldRetry = m.shouldRetryAfterError(&Error{HTTPStatus: http.StatusForbidden, Message: "Forbidden"}, 0, []string{"claude"}, "gpt-5.5", maxWait)
+	if shouldRetry {
+		t.Fatal("expected non-Codex 403 not to use transient retry")
+	}
+}
+
 type credentialRetryLimitExecutor struct {
 	id string
 

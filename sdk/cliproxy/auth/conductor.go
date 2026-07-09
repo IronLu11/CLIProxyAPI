@@ -83,10 +83,12 @@ const (
 	// success but the auth still evaluates as needing refresh (e.g. token expiry
 	// wasn't updated). Without this guard, the auto-refresh loop can tight-loop and
 	// burn CPU at idle.
-	refreshIneffectiveBackoff = 30 * time.Second
-	quotaBackoffBase          = time.Second
-	quotaBackoffMax           = 30 * time.Minute
-	transientErrorCooldown    = time.Minute
+	refreshIneffectiveBackoff    = 30 * time.Second
+	quotaBackoffBase             = time.Second
+	quotaBackoffMax              = 30 * time.Minute
+	transientErrorCooldown       = time.Minute
+	transientUpstreamBackoffBase = time.Second
+	transientUpstreamBackoffMax  = 10 * time.Second
 )
 
 var quotaCooldownDisabled atomic.Bool
@@ -3587,9 +3589,6 @@ func (m *Manager) shouldRetryAfterError(err error, attempt int, providers []stri
 	if err == nil {
 		return 0, false
 	}
-	if maxWait <= 0 {
-		return 0, false
-	}
 	status := statusCodeFromError(err)
 	if status == http.StatusOK {
 		return 0, false
@@ -3597,12 +3596,23 @@ func (m *Manager) shouldRetryAfterError(err error, attempt int, providers []stri
 	if isRequestInvalidError(err) {
 		return 0, false
 	}
-	wait, found := m.closestCooldownWait(providers, model, attempt)
-	if found {
-		if wait > maxWait {
+	if maxWait > 0 {
+		wait, found := m.closestCooldownWait(providers, model, attempt)
+		if found {
+			if wait > maxWait {
+				return 0, false
+			}
+			return wait, true
+		}
+	}
+	if isTransientUpstreamStatus(status) || isRetryableTransientForbiddenError(err, providers) {
+		if !m.retryAllowed(attempt, providers) {
 			return 0, false
 		}
-		return wait, true
+		return transientUpstreamBackoff(attempt), true
+	}
+	if maxWait <= 0 {
+		return 0, false
 	}
 	if status != http.StatusTooManyRequests {
 		return 0, false
@@ -3707,7 +3717,13 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 				if !isRequestScopedNotFoundResultError(result.Error) {
 					disableCooling := m.cooldownDisabledForAuth(auth)
 					state := ensureModelState(auth, result.Model)
-					state.Unavailable = true
+					statusCode := statusCodeFromResult(result.Error)
+					provider := strings.TrimSpace(result.Provider)
+					if provider == "" {
+						provider = auth.Provider
+					}
+					transientFailure := isTransientUpstreamStatus(statusCode) || isTransientForbiddenResult(provider, result.Error)
+					state.Unavailable = !transientFailure
 					state.Status = StatusError
 					state.UpdatedAt = now
 					if result.Error != nil {
@@ -3717,7 +3733,6 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 						auth.StatusMessage = result.Error.Message
 					}
 
-					statusCode := statusCodeFromResult(result.Error)
 					if isModelSupportResultError(result.Error) {
 						next := now.Add(12 * time.Hour)
 						state.NextRetryAfter = next
@@ -3755,8 +3770,20 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 								suspendReason = "unauthorized"
 								shouldSuspendModel = true
 							}
-						case 402, 403:
+						case 402:
 							if disableCooling {
+								state.NextRetryAfter = time.Time{}
+							} else {
+								next := now.Add(30 * time.Minute)
+								state.NextRetryAfter = next
+								suspendReason = "payment_required"
+								shouldSuspendModel = true
+							}
+						case 403:
+							if transientFailure {
+								state.Unavailable = false
+								state.NextRetryAfter = time.Time{}
+							} else if disableCooling {
 								state.NextRetryAfter = time.Time{}
 							} else {
 								next := now.Add(30 * time.Minute)
@@ -3796,11 +3823,8 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 								setModelQuota = true
 							}
 						case 408, 500, 502, 503, 504:
-							if disableCooling {
-								state.NextRetryAfter = time.Time{}
-							} else {
-								state.NextRetryAfter = nextTransientErrorRetryAfter(now)
-							}
+							state.Unavailable = false
+							state.NextRetryAfter = time.Time{}
 						default:
 							state.NextRetryAfter = time.Time{}
 						}
@@ -4272,7 +4296,9 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 	if isRequestScopedNotFoundResultError(resultErr) {
 		return
 	}
-	auth.Unavailable = true
+	statusCode := statusCodeFromResult(resultErr)
+	transientFailure := isTransientUpstreamStatus(statusCode) || isTransientForbiddenForProvider(auth.Provider, errorMessageFromResult(resultErr))
+	auth.Unavailable = !transientFailure
 	auth.Status = StatusError
 	auth.UpdatedAt = now
 	if resultErr != nil {
@@ -4281,7 +4307,6 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 			auth.StatusMessage = resultErr.Message
 		}
 	}
-	statusCode := statusCodeFromResult(resultErr)
 	if isCloudflareChallengeResultError(resultErr) {
 		auth.StatusMessage = "cloudflare challenge"
 		next, backoffLevel := nextCloudflareCooldown(auth.Quota.BackoffLevel, disableCooling, now)
@@ -4311,12 +4336,25 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 		} else {
 			auth.NextRetryAfter = now.Add(30 * time.Minute)
 		}
-	case 402, 403:
+	case 402:
 		auth.StatusMessage = "payment_required"
 		if disableCooling {
 			auth.NextRetryAfter = time.Time{}
 		} else {
 			auth.NextRetryAfter = now.Add(30 * time.Minute)
+		}
+	case 403:
+		if transientFailure {
+			auth.StatusMessage = "transient forbidden"
+			auth.Unavailable = false
+			auth.NextRetryAfter = time.Time{}
+		} else {
+			auth.StatusMessage = "payment_required"
+			if disableCooling {
+				auth.NextRetryAfter = time.Time{}
+			} else {
+				auth.NextRetryAfter = now.Add(30 * time.Minute)
+			}
 		}
 	case 404:
 		auth.StatusMessage = "not_found"
@@ -4341,16 +4379,114 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 		auth.NextRetryAfter = next
 	case 408, 500, 502, 503, 504:
 		auth.StatusMessage = "transient upstream error"
-		if disableCooling {
-			auth.NextRetryAfter = time.Time{}
-		} else {
-			auth.NextRetryAfter = nextTransientErrorRetryAfter(now)
-		}
+		auth.Unavailable = false
+		auth.NextRetryAfter = time.Time{}
 	default:
 		if auth.StatusMessage == "" {
 			auth.StatusMessage = "request failed"
 		}
 	}
+}
+
+func isTransientUpstreamStatus(statusCode int) bool {
+	switch statusCode {
+	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRetryableTransientForbiddenError(err error, providers []string) bool {
+	if statusCodeFromError(err) != http.StatusForbidden || !providersContain(providers, "codex") {
+		return false
+	}
+	return !isDefinitiveForbiddenFailureMessage(err.Error())
+}
+
+func isTransientForbiddenResult(provider string, err *Error) bool {
+	if statusCodeFromResult(err) != http.StatusForbidden {
+		return false
+	}
+	return isTransientForbiddenForProvider(provider, errorMessageFromResult(err))
+}
+
+func isTransientForbiddenForProvider(provider, message string) bool {
+	if !strings.EqualFold(strings.TrimSpace(provider), "codex") {
+		return false
+	}
+	return !isDefinitiveForbiddenFailureMessage(message)
+}
+
+func errorMessageFromResult(err *Error) string {
+	if err == nil {
+		return ""
+	}
+	if err.Message != "" {
+		return err.Message
+	}
+	return err.Error()
+}
+
+func providersContain(providers []string, provider string) bool {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		return false
+	}
+	for _, candidate := range providers {
+		if strings.EqualFold(strings.TrimSpace(candidate), provider) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDefinitiveForbiddenFailureMessage(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	if lower == "" {
+		return false
+	}
+	patterns := [...]string{
+		"insufficient_quota",
+		"usage_limit_reached",
+		"quota",
+		"billing",
+		"payment",
+		"subscription",
+		"not available for your plan",
+		"not available for your account",
+		"does not have access",
+		"do not have access",
+		"don't have access",
+		"not authorized to access",
+		"permission",
+		"entitlement",
+		"organization",
+		"project",
+	}
+	for _, pattern := range patterns {
+		if strings.Contains(lower, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func transientUpstreamBackoff(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	wait := transientUpstreamBackoffBase
+	for range attempt {
+		if wait >= transientUpstreamBackoffMax/2 {
+			return transientUpstreamBackoffMax
+		}
+		wait *= 2
+	}
+	if wait > transientUpstreamBackoffMax {
+		return transientUpstreamBackoffMax
+	}
+	return wait
 }
 
 // quotaCooldownAfterFailure returns the recovery deadline and backoff level for
