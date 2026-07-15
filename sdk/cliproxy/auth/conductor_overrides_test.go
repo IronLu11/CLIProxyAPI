@@ -14,6 +14,7 @@ import (
 )
 
 const requestScopedNotFoundMessage = "Item with id 'rs_0b5f3eb6f51f175c0169ca74e4a85881998539920821603a74' not found. Items are not persisted when `store` is set to false. Try again with `store` set to true, or remove this item from your input."
+const cloudflare520ErrorMessage = "<html><title>Web server is returning an unknown error</title><p>Cloudflare Error 520</p></html>"
 
 func TestManager_ShouldRetryAfterError_RespectsAuthRequestRetryOverride(t *testing.T) {
 	m := NewManager(nil, nil, nil)
@@ -149,6 +150,33 @@ func TestManager_ShouldRetryAfterError_RetriesTransientUpstreamWithoutCooldownWa
 	}
 }
 
+func TestManager_ShouldRetryAfterError_RetriesCloudflare520WithoutCooldownWait(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetRetryConfig(2, 0, 0)
+	if _, errRegister := m.Register(context.Background(), &Auth{ID: "auth-cloudflare-520", Provider: "claude"}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	errUpstream := &Error{HTTPStatus: cloudflareUnknownErrorStatus, Message: cloudflare520ErrorMessage}
+	if isCloudflareChallengeError(errUpstream) {
+		t.Fatal("Cloudflare 520 must be classified as a transient upstream error, not a challenge")
+	}
+
+	for attempt, want := range []time.Duration{time.Second, 2 * time.Second} {
+		wait, shouldRetry := m.shouldRetryAfterError(errUpstream, attempt, []string{"claude"}, "test-model", 0)
+		if !shouldRetry {
+			t.Fatalf("attempt %d: expected Cloudflare 520 to retry", attempt)
+		}
+		if wait != want {
+			t.Fatalf("attempt %d: wait = %v, want %v", attempt, wait, want)
+		}
+	}
+
+	if _, shouldRetry := m.shouldRetryAfterError(errUpstream, 2, []string{"claude"}, "test-model", 0); shouldRetry {
+		t.Fatal("expected retry limit to stop Cloudflare 520 retry")
+	}
+}
+
 func TestManager_MarkResult_TransientUpstreamErrorDoesNotCooldownModel(t *testing.T) {
 	previous := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)
@@ -187,6 +215,88 @@ func TestManager_MarkResult_TransientUpstreamErrorDoesNotCooldownModel(t *testin
 	}
 	if count := reg.GetModelCount(model); count <= 0 {
 		t.Fatalf("expected model count > 0 after transient upstream error, got %d", count)
+	}
+}
+
+func TestManager_MarkResult_Cloudflare520DoesNotCooldownModel(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	m := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "auth-cloudflare-520-model", Provider: "codex"}
+	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	model := "gpt-5.6-sol"
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	m.MarkResult(context.Background(), Result{
+		AuthID:   auth.ID,
+		Provider: auth.Provider,
+		Model:    model,
+		Error:    &Error{HTTPStatus: cloudflareUnknownErrorStatus, Message: cloudflare520ErrorMessage},
+	})
+
+	updated, ok := m.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatal("expected auth to be present")
+	}
+	state := updated.ModelStates[model]
+	if state == nil {
+		t.Fatal("expected model state to be present")
+	}
+	if state.Unavailable {
+		t.Fatal("Cloudflare 520 should not block the model")
+	}
+	if !state.NextRetryAfter.IsZero() {
+		t.Fatalf("Cloudflare 520 should not set model cooldown, got %v", state.NextRetryAfter)
+	}
+	if state.Quota.Exceeded || !state.Quota.NextRecoverAt.IsZero() {
+		t.Fatalf("Cloudflare 520 should not set model quota cooldown, got %+v", state.Quota)
+	}
+	if state.StatusMessage == "cloudflare challenge" {
+		t.Fatal("Cloudflare 520 should not be recorded as a challenge")
+	}
+	if count := reg.GetModelCount(model); count <= 0 {
+		t.Fatalf("expected model count > 0 after Cloudflare 520, got %d", count)
+	}
+}
+
+func TestManager_MarkResult_Cloudflare520DoesNotCooldownAuth(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	m := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "auth-cloudflare-520", Provider: "claude"}
+	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	m.MarkResult(context.Background(), Result{
+		AuthID:   auth.ID,
+		Provider: auth.Provider,
+		Error:    &Error{HTTPStatus: cloudflareUnknownErrorStatus, Message: cloudflare520ErrorMessage},
+	})
+
+	updated, ok := m.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatal("expected auth to be present")
+	}
+	if updated.Unavailable {
+		t.Fatal("Cloudflare 520 should not block the auth")
+	}
+	if !updated.NextRetryAfter.IsZero() {
+		t.Fatalf("Cloudflare 520 should not set auth cooldown, got %v", updated.NextRetryAfter)
+	}
+	if updated.Quota.Exceeded || !updated.Quota.NextRecoverAt.IsZero() {
+		t.Fatalf("Cloudflare 520 should not set auth quota cooldown, got %+v", updated.Quota)
+	}
+	if updated.StatusMessage != "transient upstream error" {
+		t.Fatalf("status message = %q, want transient upstream error", updated.StatusMessage)
 	}
 }
 
@@ -861,7 +971,7 @@ func TestManager_MarkResult_RespectsAuthDisableCoolingOverride(t *testing.T) {
 	}
 }
 
-func TestManager_MarkResult_TransientErrorCooldownDefault(t *testing.T) {
+func TestManager_MarkResult_TransientErrorDoesNotCooldownByDefault(t *testing.T) {
 	prevQuota := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)
 	prevTransient := transientErrorCooldownSeconds.Load()
@@ -898,12 +1008,11 @@ func TestManager_MarkResult_TransientErrorCooldownDefault(t *testing.T) {
 	if state == nil {
 		t.Fatalf("expected model state to be present")
 	}
-	if state.NextRetryAfter.IsZero() {
-		t.Fatal("expected transient error cooldown to keep the legacy default")
+	if state.Unavailable {
+		t.Fatal("transient upstream errors should not block the model by default")
 	}
-	diff := time.Until(state.NextRetryAfter)
-	if diff < 55*time.Second || diff > 65*time.Second {
-		t.Fatalf("expected transient error cooldown to be ~60 seconds, got %v", diff)
+	if !state.NextRetryAfter.IsZero() {
+		t.Fatalf("transient upstream errors should not set a cooldown by default, got %v", state.NextRetryAfter)
 	}
 }
 

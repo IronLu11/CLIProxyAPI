@@ -220,6 +220,7 @@ func TestManager_MarkResult_PersistsCooldownOnlyWhenStateChanges(t *testing.T) {
 	store := &recordingCooldownStateStore{}
 	manager := NewManager(nil, nil, nil)
 	manager.SetCooldownStateStore(store)
+	retryAfter := time.Minute
 
 	auth := &Auth{ID: "auth-1", Provider: "xai", Status: StatusActive}
 	if _, errRegister := manager.Register(WithSkipPersist(context.Background()), auth); errRegister != nil {
@@ -232,11 +233,12 @@ func TestManager_MarkResult_PersistsCooldownOnlyWhenStateChanges(t *testing.T) {
 	}
 
 	manager.MarkResult(context.Background(), Result{
-		AuthID:   auth.ID,
-		Provider: "xai",
-		Model:    "grok-4",
-		Success:  false,
-		Error:    &Error{Message: "upstream unavailable", HTTPStatus: 500},
+		AuthID:     auth.ID,
+		Provider:   "xai",
+		Model:      "grok-4",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error:      &Error{Message: "rate limited", HTTPStatus: 429},
 	})
 	if got := store.saveCount.Load(); got != 1 {
 		t.Fatalf("cooldown failure saved cooldown state %d times, want 1", got)

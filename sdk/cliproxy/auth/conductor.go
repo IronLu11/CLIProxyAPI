@@ -89,6 +89,7 @@ const (
 	transientErrorCooldown       = time.Minute
 	transientUpstreamBackoffBase = time.Second
 	transientUpstreamBackoffMax  = 10 * time.Second
+	cloudflareUnknownErrorStatus = 520
 )
 
 var quotaCooldownDisabled atomic.Bool
@@ -99,7 +100,7 @@ func SetQuotaCooldownDisabled(disable bool) {
 	quotaCooldownDisabled.Store(disable)
 }
 
-// SetTransientErrorCooldownSeconds configures cooldowns for 408/500/502/503/504.
+// SetTransientErrorCooldownSeconds configures cooldowns for 408/500/502/503/504/520.
 // 0 keeps the legacy default; negative values disable transient error cooldowns.
 func SetTransientErrorCooldownSeconds(seconds int) {
 	transientErrorCooldownSeconds.Store(int64(seconds))
@@ -3822,7 +3823,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 								shouldSuspendModel = true
 								setModelQuota = true
 							}
-						case 408, 500, 502, 503, 504:
+						case 408, 500, 502, 503, 504, cloudflareUnknownErrorStatus:
 							state.Unavailable = false
 							state.NextRetryAfter = time.Time{}
 						default:
@@ -4209,11 +4210,17 @@ func isCloudflareChallengeError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if isTransientUpstreamStatus(statusCodeFromError(err)) {
+		return false
+	}
 	return isCloudflareChallengeErrorMessage(err.Error())
 }
 
 func isCloudflareChallengeResultError(err *Error) bool {
 	if err == nil {
+		return false
+	}
+	if isTransientUpstreamStatus(statusCodeFromResult(err)) {
 		return false
 	}
 	return isCloudflareChallengeErrorMessage(err.Message)
@@ -4377,7 +4384,7 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 		}
 		auth.Quota.NextRecoverAt = next
 		auth.NextRetryAfter = next
-	case 408, 500, 502, 503, 504:
+	case 408, 500, 502, 503, 504, cloudflareUnknownErrorStatus:
 		auth.StatusMessage = "transient upstream error"
 		auth.Unavailable = false
 		auth.NextRetryAfter = time.Time{}
@@ -4390,7 +4397,7 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 
 func isTransientUpstreamStatus(statusCode int) bool {
 	switch statusCode {
-	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, cloudflareUnknownErrorStatus:
 		return true
 	default:
 		return false
